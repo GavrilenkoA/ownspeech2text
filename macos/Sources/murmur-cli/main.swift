@@ -86,6 +86,16 @@ func selftest(_ prompts: String) -> Int32 {
             out("FAIL guard \(t) | \(o) -> \(v.action.rawValue)/\(v.reason), want \(act.rawValue)/\(reason)")
         }
     }
+    // ctx v2 user.dictionary: same text as prompts/render.py render_context_v2 (no shared golden: the Android
+    // RoundTripTest decodes every examples/ctxv2_* file and has no dictionary yet).
+    var dctx = CtxV2(app: .init(label: "Slack", category: "work_chat"), field: .init(kind: "message"), language: .init(asr: "ru"),
+                     privacy: .init(level: "app_only", reason: "user_setting"))
+    dctx.user = .init(dictionary: CtxV2.User.entries("Triton,  triton ;нейроранкер\nCatBoost."))
+    let dwant = "<context>\nApp: Slack — message field\nDictation language: Russian\nUser's dictionary: Triton; нейроранкер; CatBoost\n</context>"
+    if PromptRenderer.renderContext(dctx) == dwant { passed += 1 } else { failed += 1; out("FAIL dictionary render:\n\(PromptRenderer.renderContext(dctx))") }
+    let dv = OutputGuard.guardOutput(transcript: "проверь статус в тритоне и орсид", output: "Проверь статус в Triton и ORCID.",
+                                     ctx: { var c = dctx; c.user = .init(dictionary: ["Triton", "ORCID"]); return c }())
+    if dv.action == .accept { passed += 1 } else { failed += 1; out("FAIL dictionary guard: \(dv.action.rawValue)/\(dv.reason)") }
     out("selftest: \(passed) passed, \(failed) failed")
     return failed == 0 ? 0 : 1
 }
@@ -189,10 +199,17 @@ case "asr-batch":
         } catch { out(#"{"file":"\#(path)","error":"\#(error.localizedDescription)"}"#) }
     }
 
+case "speech-gate":
+    // speech-gate <file with one WAV path per line>: seconds above SpeechGate.thresholdDB and the gate's decision.
+    for path in (try String(contentsOfFile: args[2], encoding: .utf8)).split(separator: "\n").map(String.init) where !path.isEmpty {
+        let samples = try WAV.read(URL(fileURLWithPath: path))
+        out("\(String(format: "%.2f", SpeechGate.speechSeconds(samples)))\t\(SpeechGate.hasSpeech(samples) ? "speech" : "silent")\t\(path)")
+    }
+
 case "clean-batch":
     // clean-batch <model id under models/> <template> <in.jsonl> -> JSONL on stdout.
     // In: {id, transcript, appName, bundleID, category, language, terms?}. The context is built as ContextCapture does
-    // (no field text or screen OCR: the history keeps neither); `terms` goes in as one screen line.
+    // (no field text or screen OCR: the history keeps neither); `terms` is the Settings vocabulary (user.dictionary).
     guard args.count >= 5 else { fail("usage: murmur-cli clean-batch <model id> <template> <in.jsonl>") }
     let entry: [String: Any] = ["id": args[2], "kind": "llm", "displayName": args[2], "publisher": "", "params": 0,
                                 "languages": "", "license": "", "description": "", "runtime": "llama.cpp", "default": false,
@@ -220,12 +237,13 @@ case "clean-batch":
             ctx.field = .init(kind: kind)
             ctx.language = .init(asr: (j["language"] as? String).flatMap { $0.isEmpty ? nil : $0 })
             ctx.privacy = .init(level: "full")
-            if let t = j["terms"] as? String, !t.isEmpty {
-                ctx.screen = .init(size: [1512, 982], lines: [.init(text: t, conf: 1.0, box: [0, 0, 1500, 30])])
-            }
+            if let t = j["terms"] as? String, !t.isEmpty { ctx.user = .init(dictionary: CtxV2.User.entries(t)) }
+            // MURMUR_PREFILL=1: read the prompt prefix first (untimed), as the app does while the user speaks.
+            if ProcessInfo.processInfo.environment["MURMUR_PREFILL"] == "1" { await Cleaner.prefill(ctx: ctx, config: cfg, llm: server) }
             let c = await Cleaner.run(transcript: j["transcript"] as? String ?? "", ctx: ctx, config: cfg, llm: server)
             let o: [String: Any] = ["id": j["id"] ?? "", "text": c.text, "action": c.action, "reason": c.reason,
-                                    "seconds": c.llmSeconds, "raw": c.rawOutput ?? ""]
+                                    "seconds": c.llmSeconds, "raw": c.rawOutput ?? "",
+                                    "promptTokens": c.promptTokens, "predictedTokens": c.predictedTokens]
             out(String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self))
         }
         server.stop()

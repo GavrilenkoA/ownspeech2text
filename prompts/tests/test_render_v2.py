@@ -169,3 +169,30 @@ class V2Sets(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Dictionary(unittest.TestCase):
+    """ctx v2 user.dictionary (macOS Settings → vocabulary): one line after the language, at every privacy level."""
+
+    def test_line_and_limits(self):
+        ctx = C([L("Привет", 40, 300)], user={"dictionary": ["Triton", " triton ", "", "нейроранкер", "x" * 70]})
+        out = render.render_context_v2(ctx).split("\n")
+        self.assertEqual(out[3], "User's dictionary: Triton; нейроранкер; " + render.clip_end("x" * 70, 60))
+        many = render.dictionary_v2({"user": {"dictionary": [f"term{i:02d}" for i in range(80)]}})
+        self.assertEqual(len(many), render.MAX_DICTIONARY_V2)
+        self.assertEqual(render.render_context_v2(C([L("Привет", 40, 300)])),
+                         render.render_context_v2(C([L("Привет", 40, 300)], user={"dictionary": []})))
+
+    def test_shown_without_screen(self):
+        ctx = C([L("Секрет", 40, 300)], user={"dictionary": ["CatBoost"]}, privacy={"level": "app_only"})
+        text = render.render_context_v2(ctx)
+        self.assertIn("User's dictionary: CatBoost", text)
+        self.assertNotIn("Секрет", text)
+
+    def test_guard_allows_dictionary_words(self):
+        tr = "проверь статус в тритоне и орсид"
+        out = "Проверь статус в Triton и ORCID."
+        base = C([], user={"dictionary": ["Triton", "ORCID"]})
+        self.assertEqual(guard.guard(tr, out, base).action, "accept")
+        leak = guard.guard(tr, "User's dictionary: Triton; ORCID", base)
+        self.assertEqual((leak.action, leak.reason), ("fallback", "R2_leaked_tags"))

@@ -30,7 +30,7 @@ open /Applications/Murmur.app
 
 On first launch the Setup page asks for Microphone, Accessibility (hotkey, reading the field, pasting) and,
 optionally, Screen Recording (screen text for names and terms), and downloads the default models
-(Whisper Large v3 Turbo Q5_0, 547 MB; Qwen3.5 2B Q4_K_M, 1.2 GB) into `~/Library/Application Support/Murmur/models`.
+(Whisper Large v3 Turbo Q5_0, 547 MB; Qwen3.5 9B Q4_K_M, 5.7 GB) into `~/Library/Application Support/Murmur/models`.
 
 The app is ad-hoc signed, so macOS forgets the Accessibility grant after every rebuild (it is keyed to the code
 hash) while the switch in System Settings may still look on. Symptom: the pill says "Copied · allow Accessibility
@@ -85,6 +85,8 @@ make selftest     # ctx v2 + full-prompt goldens (qwen3.5, lfm3) byte-exact, gua
 make guard-diff   # Swift guard vs prompts/guard.py on every ctx v2 eval row x 17 output perturbations
 .build/release/murmur-cli pipeline speech.wav     # whisper + cleanup on a file, with timings
 .build/release/murmur-cli clean "…" ../prompts/examples/ctxv2_chat_ru.input.json
+.build/release/murmur-cli asr-batch <model.bin> auto "<vocabulary>" wavs.txt > asr.jsonl     # batch bench
+MURMUR_PREFILL=1 .build/release/murmur-cli clean-batch qwen3.5-9b@q4_k_m qwen3.5 in.jsonl     # see tools/eval
 ```
 
 Measured on this machine (M-series, 48 GB) with the default models:
@@ -100,9 +102,30 @@ Measured on this machine (M-series, 48 GB) with the default models:
 Not verified here (needs a person at the Mac): the hotkey, HUD, Accessibility reading and pasting in real apps,
 Screen Recording capture, microphone capture in the app, the SwiftUI screens.
 
-Known quality issues of the default 2B cleanup model (model, not pipeline): it sometimes misreads self-corrections
-("в 3 нет в 4 часа" → "в 3:40") and can drop sentence capitalisation in casual chat. LFM3 1.7B, the Android
-recommendation, is one click away in Models (mind its licence).
+### Accuracy on real dictations (`tools/eval`)
+
+106 real Russian/English dictations from the History (ML engineering speech: Triton, CatBoost, Ready, PR…), each run
+through every variant with the app's own code (`murmur-cli asr-batch` / `clean-batch`, `tools/eval/asr_sherpa.py`),
+scored with `tools/eval/report.py` against references drafted from all hypotheses (not checked against the audio).
+WER on words, so a wrong ending is an error; "clean" = against the text a good editor would produce.
+
+| Pipeline | WER clean | mean s | median s |
+|---|---|---|---|
+| Turbo Q5 + Qwen3.5 2B (old default) | 12.3 % | 1.98 | 1.83 |
+| Turbo Q5 + vocabulary, no cleanup | 10.3 % | 1.19 | 1.08 |
+| Turbo Q5 + vocabulary + Qwen3.5 9B (prompt prefilled) | 10.7 % | 2.53 | 2.19 |
+| GigaAM v3 (sherpa-onnx) + Qwen3.5 35B-A3B (prefilled) | 10.5 % | 1.20 | 0.96 |
+
+Findings: Whisper Large v3 is not better than Turbo here, and quantisation hardly matters; the vocabulary as Whisper's
+initial prompt removes ~10 % of ASR errors; the 2B cleanup made 23 dictations worse and 7 better (wrong person and
+endings, "ранкер" → "раннер"), 9B with the vocabulary 16 worse and 24 better; speculative decoding (n-gram or a 0.8B
+draft) gives < 10 % on the hybrid Qwen3.5; the prompt prefix (everything before the transcript) is read while the
+user speaks (`Cleaner.prefill`), which halves the cleanup time with byte-identical output. Whisper costs ~1 s per
+call whatever the length (a fitted `audio_ctx` breaks Turbo: 42 % WER), GigaAM 0.25 s but it cannot do English.
+
+The vocabulary (Settings) goes to Whisper as the initial prompt and to the cleanup prompt as `User's dictionary`
+(ctx v2 `user.dictionary`, prompts/render.py `dictionary_v2`); the guard allows new words from it. Recordings with
+less than 0.25 s above -45 dBFS are not transcribed ("No speech"): Whisper invents "Thank you." on silence.
 
 ## Next steps
 

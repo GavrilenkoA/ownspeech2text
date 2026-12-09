@@ -24,6 +24,9 @@ final class Dictation: ObservableObject {
     private let recorder = AudioRecorder()
     private var focus = FocusSnapshot()
     private var screenTask: Task<(CtxV2.Screen, [Int]?)?, Never>?
+    /// Language Whisper reported last time: the guess for "Dictation language" in the prefilled prompt when the
+    /// setting is Auto-detect (a wrong guess only costs re-reading the prompt from that line on).
+    private var lastLanguage = "ru"
     private var startedAt = Date()
     private var resultTimer: Timer?
 
@@ -69,6 +72,19 @@ final class Dictation: ObservableObject {
         let wantScreen = s.contextLevel == "full" && s.screenOCR && !focus.isPassword && !focus.denylisted && s.llmModel != nil
         let pid = focus.pid, frame = focus.fieldFrame
         screenTask = wantScreen ? Task.detached { await ContextCapture.screen(pid: pid, field: frame) } : nil
+
+        // Read the cleanup prompt up to the transcript (system, style, context, dictionary, screen text) into the
+        // model's cache while the user speaks: at the end only the transcript is left to read (~1 s saved on 9B).
+        if s.llmModel?.isInstalled == true, !focus.isPassword {
+            let snap = focus, task = screenTask, level = s.contextLevel, cfg = s.cleanupConfig
+            let lang = s.language == "auto" ? lastLanguage : s.language
+            let dictionary = CtxV2.User.entries(s.vocabulary)
+            Task.detached { [llm] in
+                let screen = await task?.value
+                let ctx = ContextCapture.build(snap, screen: screen ?? nil, language: lang, level: level, dictionary: dictionary)
+                await Cleaner.prefill(ctx: ctx, config: cfg, llm: llm)
+            }
+        }
     }
 
     func cancel() {
@@ -85,6 +101,7 @@ final class Dictation: ObservableObject {
         Sounds.play("Pop")
         let audioSeconds = Double(samples.count) / 16000
         guard audioSeconds >= 0.3 else { show(.done("Too short", ok: false)); return }
+        guard SpeechGate.hasSpeech(samples) else { show(.done("No speech", ok: false)); return }
         phase = .processing("Transcribing…")
         let s = Settings.shared
         let asr = s.asrModel!
@@ -107,11 +124,13 @@ final class Dictation: ObservableObject {
                 let r = try whisper.transcribe(samples, modelPath: asr.mainFile.path, language: lang, prompt: vocab.isEmpty ? nil : vocab)
                 item.transcript = r.text
                 item.language = r.language
+                if !r.language.isEmpty { await MainActor.run { Dictation.shared.lastLanguage = r.language } }
                 item.asrSeconds = r.seconds
                 if cfg.model != nil { await MainActor.run { Dictation.shared.phase = .processing("Cleaning up…") } }
                 // OCR has had the whole recording to finish; do not wait long for it.
                 let screen = await Self.withTimeout(1.5) { await screenTask?.value }
-                let ctx = ContextCapture.build(focus, screen: screen ?? nil, language: r.language, level: level)
+                let ctx = ContextCapture.build(focus, screen: screen ?? nil, language: r.language, level: level,
+                                               dictionary: CtxV2.User.entries(vocab))
                 item.screenLines = ctx.screen?.lines?.count ?? 0
                 let c = await Cleaner.run(transcript: r.text, ctx: ctx, config: cfg, llm: llm)
                 item.text = c.text

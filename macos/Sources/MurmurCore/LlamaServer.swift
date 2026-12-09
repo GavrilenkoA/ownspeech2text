@@ -58,6 +58,10 @@ public final class LlamaServer: @unchecked Sendable {
         p.executableURL = URL(fileURLWithPath: bin)
         p.arguments = ["-m", model, "--host", "127.0.0.1", "--port", String(port), "-c", "8192", "-np", "1",
                        "-ngl", "999", "--no-webui", "--log-disable", "-fa", "on"]
+        // Benchmarks only: extra llama-server flags (e.g. speculative decoding variants), space-separated.
+        if let extra = ProcessInfo.processInfo.environment["MURMUR_LLAMA_ARGS"], !extra.isEmpty {
+            p.arguments! += extra.split(separator: " ").map(String.init)
+        }
         let log = Paths.logs.appendingPathComponent("llama-server.log")
         FileManager.default.createFile(atPath: log.path, contents: nil)
         let h = try FileHandle(forWritingTo: log)
@@ -103,6 +107,27 @@ public final class LlamaServer: @unchecked Sendable {
         guard let (d, _) = try? await URLSession.shared.data(for: req),
               let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any], let t = j["tokens"] as? [Any] else { return nil }
         return t.count
+    }
+
+    /// Reads `prompt` into the KV cache without generating (n_predict 0), so the next completion that starts with it
+    /// only has to read the rest. Called while the user is still speaking, with everything before the transcript.
+    /// Returns the number of tokens read (0 when the server already had them).
+    @discardableResult
+    public func prefill(model: String, prompt: String, timeout: Double = 30) async throws -> Int {
+        try await ensureStarted(model: model)
+        var p = prompt
+        if p.hasPrefix("<|startoftext|>") { p.removeFirst("<|startoftext|>".count) }
+        let body: [String: Any] = ["prompt": p, "n_predict": 0, "cache_prompt": true, "stream": false]
+        let port = lock.withLock { self.port }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/completion")!)
+        req.httpMethod = "POST"
+        req.timeoutInterval = timeout
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (d, _) = try await URLSession.shared.data(for: req)
+        armIdle()
+        let j = (try? JSONSerialization.jsonObject(with: d) as? [String: Any]) ?? [:]
+        return (j["timings"] as? [String: Any])?["prompt_n"] as? Int ?? 0
     }
 
     public func complete(model: String, prompt: String, transcript: String, timeout: Double = 30) async throws -> Completion {

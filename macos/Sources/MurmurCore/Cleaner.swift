@@ -41,6 +41,23 @@ public enum Cleaner {
         return PromptRenderer.chat(system: system, user: user, template: model.template ?? "qwen3.5")
     }
 
+    /// Everything of the prompt before the transcript: system, style, context. It does not depend on what is said,
+    /// so `prefill` reads it into the server's cache while the user speaks and `run` then reads only the transcript.
+    public static func promptPrefix(model: ModelEntry, ctx: CtxV2?, config: CleanupConfig) -> String {
+        let mark = "MURMURTRANSCRIPTMARK"
+        let full = renderPrompt(model: model, ctx: ctx, transcript: mark, config: config)
+        return full.range(of: mark).map { String(full[..<$0.lowerBound]) } ?? ""
+    }
+
+    /// Warm the cleanup model with the prompt prefix (no-op without a model or for password fields). Safe to call
+    /// several times: the server skips tokens it already has.
+    public static func prefill(ctx: CtxV2?, config: CleanupConfig, llm: LlamaServer) async {
+        guard let model = config.model, model.isInstalled, ctx?.privacy?.reason != "password_field" else { return }
+        let prefix = promptPrefix(model: model, ctx: ctx, config: config)
+        guard !prefix.isEmpty else { return }
+        _ = try? await llm.prefill(model: model.mainFile.path, prompt: prefix)
+    }
+
     public static func run(transcript: String, ctx: CtxV2?, config: CleanupConfig, llm: LlamaServer) async -> CleanupResult {
         let pre = OutputGuard.precheck(transcript)
         if pre.skip { return CleanupResult(text: "", action: "empty", reason: pre.reason) }

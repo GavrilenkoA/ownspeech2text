@@ -116,8 +116,10 @@ enum ContextCapture {
     }
 
     /// ctx v2 under the privacy level (prompts/render.py NO_SCREEN_LEVEL).
-    static func build(_ s: FocusSnapshot, screen: (CtxV2.Screen, [Int]?)?, language: String?, level: String) -> CtxV2 {
+    static func build(_ s: FocusSnapshot, screen: (CtxV2.Screen, [Int]?)?, language: String?, level: String,
+                      dictionary: [String] = []) -> CtxV2 {
         var ctx = CtxV2()
+        if !dictionary.isEmpty { ctx.user = .init(dictionary: dictionary) }
         ctx.app = .init(package: s.bundleID, label: s.appName, category: s.category)
         if let k = s.fieldKind {
             ctx.field = .init(kind: k, hint: s.hint, box: screen?.1, beforeCursor: s.beforeCursor)

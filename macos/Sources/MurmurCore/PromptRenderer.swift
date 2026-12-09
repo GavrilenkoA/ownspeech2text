@@ -5,6 +5,8 @@ import Foundation
 /// Must reproduce prompts/examples/ctxv2_*.{qwen3.5,lfm3}.default.v1.txt byte for byte (`murmur-cli selftest`).
 public enum PromptRenderer {
     static let maxBeforeCursor = 300
+    static let maxDictionary = 40     // render.py MAX_DICTIONARY_V2
+    static let maxTermsChars = 400    // render.py MAX_TERMS_CHARS
 
     static let langNames = ["ru": "Russian", "en": "English", "uk": "Ukrainian", "de": "German", "fr": "French", "es": "Spanish"]
 
@@ -122,6 +124,23 @@ public enum PromptRenderer {
         return blocks
     }
 
+    /// render.py dictionary_v2: cleaned, deduplicated (casefold), <= maxDictionary entries of <= 60 characters,
+    /// maxTermsChars in all. The guard allows new words from it.
+    public static func dictionary(_ ctx: CtxV2?) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        var used = 0
+        for t in ctx?.user?.dictionary ?? [] {
+            let txt = clipEnd(clean(t), 60)
+            if txt.isEmpty || seen.contains(Py.casefold(txt)) { continue }
+            if out.count >= maxDictionary || used + Py.len(txt) + 2 > maxTermsChars { break }
+            seen.insert(Py.casefold(txt))
+            out.append(txt)
+            used += Py.len(txt) + 2
+        }
+        return out
+    }
+
     public static func renderContext(_ ctx: CtxV2, _ o: Ctx2 = Ctx2()) -> String {
         let privacy = ctx.privacy?.level ?? "full"
         var label = clean(ctx.app?.label)
@@ -132,6 +151,8 @@ public enum PromptRenderer {
         let hint = clipEnd(clean(ctx.field?.hint), 60)
         if !hint.isEmpty && privacy != "none" { out.append("Field hint: «\(hint)»") }
         if let lang = ctx.language?.asr, !lang.isEmpty { out.append("Dictation language: \(langNames[lang] ?? lang)") }
+        let dic = dictionary(ctx)
+        if !dic.isEmpty { out.append("User's dictionary: " + dic.joined(separator: "; ")) }
         if privacy == "app_only" || privacy == "none" {
             return "<context>\n" + out.joined(separator: "\n") + "\n</context>"
         }

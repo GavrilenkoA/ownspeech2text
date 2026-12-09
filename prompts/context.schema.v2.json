@@ -161,6 +161,21 @@
           ]
         }
       }
+    },
+    "user": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional. The user's own settings, not screen data: rendered at every privacy level.",
+      "properties": {
+        "dictionary": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 200,
+          "description": "Names and terms the user dictates (Settings → vocabulary). render.py dictionary_v2 shows up to MAX_DICTIONARY_V2 of them as \"User's dictionary: a; b\"; the guard counts their words as context."
+        }
+      }
     }
   }
 }

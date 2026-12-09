@@ -38,7 +38,7 @@ public enum OutputGuard {
     static let label = Rx("^\\s*(?:output|edited text|edited|result|corrected text|text|вывод|результат|текст|" +
                           "исправленный текст|отредактированный текст)\\s*:\\s*", [.caseInsensitive])
     static let leak = Rx("</?(?:context|transcript|preferences)>|^\\s*Style:|<\\|im_|<think|Names and terms on screen|" +
-                         "Dictation language:|Text already in the field", [.caseInsensitive, .anchorsMatchLines])
+                         "User's dictionary:|Dictation language:|Text already in the field", [.caseInsensitive, .anchorsMatchLines])
     static let b = "(?![" + Py.W + "])"
     static let preamble = Rx(
         "^\\s*(?:sure\(b)|certainly\(b)|of course\(b)|here is\(b)|here's\(b)|here are\(b)|okay, here\(b)|i'm sorry\(b)|i cannot\(b)|" +
@@ -157,6 +157,7 @@ public enum OutputGuard {
             parts += (ctx.screen?.lines ?? []).map(\.text)
             parts.append(ctx.field?.beforeCursor ?? "")
             parts.append(ctx.field?.hint ?? "")
+            parts += PromptRenderer.dictionary(ctx)
         }
         return Set(parts.flatMap { words($0).map { Py.head($0, 5) } })
     }

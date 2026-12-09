@@ -9,9 +9,12 @@ public struct CtxV2: Codable, Equatable, Sendable {
     public var screen: Screen?
     public var language: Language?
     public var privacy: Privacy?
+    public var user: User?
 
-    public init(app: App? = nil, field: Field? = nil, screen: Screen? = nil, language: Language? = nil, privacy: Privacy? = nil) {
+    public init(app: App? = nil, field: Field? = nil, screen: Screen? = nil, language: Language? = nil, privacy: Privacy? = nil,
+                user: User? = nil) {
         self.app = app; self.field = field; self.screen = screen; self.language = language; self.privacy = privacy
+        self.user = user
     }
 
     public struct App: Codable, Equatable, Sendable {
@@ -55,6 +58,19 @@ public struct CtxV2: Codable, Equatable, Sendable {
     public struct Language: Codable, Equatable, Sendable {
         public var asr: String?
         public init(asr: String?) { self.asr = asr }
+    }
+
+    /// The user's own settings, not screen data (rendered at every privacy level).
+    public struct User: Codable, Equatable, Sendable {
+        public var dictionary: [String]?
+        public init(dictionary: [String]? = nil) { self.dictionary = dictionary }
+
+        /// Settings vocabulary ("ClickHouse, Kubernetes; Тимур Галиев" or one per line) -> entries.
+        public static func entries(_ vocabulary: String) -> [String] {
+            vocabulary.split(whereSeparator: { ",;\n".contains($0) })
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: ".")) }
+                .filter { !$0.isEmpty }
+        }
     }
 
     public struct Privacy: Codable, Equatable, Sendable {

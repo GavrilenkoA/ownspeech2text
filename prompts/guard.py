@@ -70,7 +70,7 @@ _CHAT_TOKENS = re.compile(r"<\|[a-z_]+\|>|<\|im_end\|>|<\|endoftext\|>")
 _LABEL = re.compile(r"^\s*(?:output|edited text|edited|result|corrected text|text|вывод|результат|текст|"
                     r"исправленный текст|отредактированный текст)\s*:\s*", re.I)
 _LEAK = re.compile(r"</?(?:context|transcript|preferences)>|^\s*Style:|<\|im_|<think|Names and terms on screen|"
-                   r"Dictation language:|Text already in the field", re.I | re.M)
+                   r"User's dictionary:|Dictation language:|Text already in the field", re.I | re.M)
 _PREAMBLE = re.compile(
     r"^\s*(?:sure\b|certainly\b|of course\b|here is\b|here's\b|here are\b|okay, here\b|i'm sorry\b|i cannot\b|"
     r"as an ai\b|конечно[,!]|вот (?:исправленный|ваш|отредактированный|готовый)|исправленный текст|"
@@ -208,7 +208,7 @@ def _screen_terms(ctx: dict) -> list[str]:
 def _screen_words(ctx: dict) -> set[str]:
     if ctx.get("v") == 2:
         f = ctx.get("field") or {}
-        parts = _ocr_lines(ctx) + [f.get("before_cursor") or "", f.get("hint") or ""]
+        parts = _ocr_lines(ctx) + [f.get("before_cursor") or "", f.get("hint") or ""] + _render().dictionary_v2(ctx)
         return {w[:5] for p in parts for w in _words(p)}
     conv = ctx.get("conversation") or {}
     parts = _screen_terms(ctx) + [m.get("text") or "" for m in (conv.get("messages") or [])]

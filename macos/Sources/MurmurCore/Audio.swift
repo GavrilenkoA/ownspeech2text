@@ -97,3 +97,28 @@ public enum WAV {
         return Array(UnsafeBufferPointer(start: out.floatChannelData![0], count: Int(out.frameLength)))
     }
 }
+
+/// Speech presence before ASR. Whisper invents text on silence ("Thank you.", "Bye.", "Продолжение следует…"),
+/// more often with a vocabulary prompt. Measured on 106 real dictations: the 4 silent ones had <= 0.09 s of 30 ms
+/// frames above -45 dBFS, the shortest speech ("Алло.") 0.42 s.
+public enum SpeechGate {
+    public static let thresholdDB: Float = -45
+    public static let minSpeechSeconds = 0.25
+
+    /// Seconds of 30 ms frames (16 kHz) whose mean power is above `thresholdDB`.
+    public static func speechSeconds(_ samples: [Float], thresholdDB: Float = thresholdDB) -> Double {
+        let n = 480
+        let limit = powf(10, thresholdDB / 10)
+        var frames = 0
+        var i = 0
+        while i + n <= samples.count {
+            var e: Float = 0
+            for j in i..<(i + n) { e += samples[j] * samples[j] }
+            if e / Float(n) > limit { frames += 1 }
+            i += n
+        }
+        return Double(frames) * 0.03
+    }
+
+    public static func hasSpeech(_ samples: [Float]) -> Bool { speechSeconds(samples) >= minSpeechSeconds }
+}

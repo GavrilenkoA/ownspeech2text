@@ -36,6 +36,7 @@ MAX_MESSAGE_CHARS = 160
 MAX_TERMS = 40
 MAX_TERMS_CHARS = 400
 MAX_DICTIONARY = 20
+MAX_DICTIONARY_V2 = 40  # ctx v2 user.dictionary: entries shown, and at most MAX_TERMS_CHARS characters
 MAX_SNIPPETS = 3
 MAX_SNIPPET_CHARS = 120
 MAX_TITLE_CHARS = 60
@@ -327,6 +328,22 @@ def ocr_terms(texts: list[str], limit: int = 20) -> list[str]:
     return out[:limit]
 
 
+def dictionary_v2(ctx: dict) -> list[str]:
+    """ctx v2 user.dictionary as rendered: cleaned, deduplicated (casefold), at most MAX_DICTIONARY_V2 entries of
+    <= 60 characters and MAX_TERMS_CHARS in all. Shared with the guard (new words from it are allowed)."""
+    out, seen, used = [], set(), 0
+    for t in ((ctx.get("user") or {}).get("dictionary") or []):
+        txt = clip_end(clean(t), 60)
+        if not txt or txt.casefold() in seen:
+            continue
+        if len(out) >= MAX_DICTIONARY_V2 or used + len(txt) + 2 > MAX_TERMS_CHARS:
+            break
+        seen.add(txt.casefold())
+        out.append(txt)
+        used += len(txt) + 2
+    return out
+
+
 def render_context_v2(ctx: dict, ctx2: dict | None = None) -> str:
     o = {**CTX2_DEFAULT, **(ctx2 or {})}
     privacy = (ctx.get("privacy") or {}).get("level", "full")
@@ -342,6 +359,9 @@ def render_context_v2(ctx: dict, ctx2: dict | None = None) -> str:
     lang = (ctx.get("language") or {}).get("asr")
     if lang:
         out.append(f"Dictation language: {LANG_NAMES.get(lang, lang)}")
+    dic = dictionary_v2(ctx)
+    if dic:  # the user's own words, not screen data: shown at every privacy level
+        out.append("User's dictionary: " + "; ".join(dic))
     if privacy in ("app_only", "none"):
         return "<context>\n" + "\n".join(out) + "\n</context>"
     before = clip_start(clean(field.get("before_cursor")), MAX_BEFORE_CURSOR)
