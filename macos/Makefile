@@ -3,9 +3,12 @@ APP      := build/Murmur.app
 CONFIG   ?= release
 BIN      := .build/$(CONFIG)
 RES      := Sources/MurmurCore/Resources/prompts
-SIGN_ID  ?= -
+# Stable local certificate (`make signing-cert`, once per Mac) keeps the Accessibility grant across rebuilds;
+# without it the build is ad-hoc signed and macOS asks again after every rebuild.
+SIGN_NAME := Murmur Local Signing
+SIGN_ID  ?= $(shell security find-certificate -c "$(SIGN_NAME)" >/dev/null 2>&1 && echo "$(SIGN_NAME)" || echo -)
 
-.PHONY: all prompts build cli app run install regrant selftest guard-diff clean
+.PHONY: all prompts build cli app run install regrant signing-cert selftest guard-diff clean
 
 all: app
 
@@ -29,7 +32,7 @@ app: build
 	cp Support/Info.plist $(APP)/Contents/Info.plist
 	cp Support/AppIcon.icns $(APP)/Contents/Resources/ 2>/dev/null || true
 	codesign --force --deep --sign "$(SIGN_ID)" --identifier app.murmur.mac $(APP)
-	@echo "built $(APP)"
+	@echo "built $(APP) (signed: $(SIGN_ID))"
 
 run: app
 	open $(APP)
@@ -40,6 +43,9 @@ install: app
 
 # Ad-hoc signatures change on every build and macOS then ignores the old Accessibility grant (the switch may
 # still look on). Drop Murmur's stale entries and open the pane to add it again.
+signing-cert:
+	tools/signing-cert.sh "$(SIGN_NAME)"
+
 regrant:
 	-tccutil reset Accessibility app.murmur.mac
 	-tccutil reset ScreenCapture app.murmur.mac

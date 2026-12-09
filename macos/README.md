@@ -23,7 +23,8 @@ Requirements: Apple Silicon, macOS 14+, Command Line Tools (Xcode not needed), H
 ```bash
 brew install whisper-cpp llama.cpp
 cd macos
-make app          # build/Murmur.app (release, ad-hoc signed)
+make signing-cert # once per Mac: local code-signing certificate, keeps permissions across rebuilds
+make app          # build/Murmur.app (release; signed with that certificate, else ad-hoc)
 make install      # copies it to /Applications
 open /Applications/Murmur.app
 ```
@@ -32,10 +33,12 @@ On first launch the Setup page asks for Microphone, Accessibility (hotkey, readi
 optionally, Screen Recording (screen text for names and terms), and downloads the default models
 (Whisper Large v3 Turbo Q5_0, 547 MB; Qwen3.5 9B Q4_K_M, 5.7 GB) into `~/Library/Application Support/Murmur/models`.
 
-The app is ad-hoc signed, so macOS forgets the Accessibility grant after every rebuild (it is keyed to the code
-hash) while the switch in System Settings may still look on. Symptom: the pill says "Copied · allow Accessibility
-to paste" and the text is only on the clipboard. Fix: `make regrant` (drops Murmur's stale entries and opens the
-pane), then add Murmur again and restart it. Or sign with a stable certificate: `make app SIGN_ID="Your Certificate Name"`.
+macOS keys the Accessibility grant to the app's code signature. Ad-hoc signed (no certificate), that is the code
+hash, so every rebuild loses the grant while the switch in System Settings may still look on. Symptom: the pill says
+"Copied · allow Accessibility to paste" and the text is only on the clipboard. `make signing-cert` creates a
+self-signed "Murmur Local Signing" certificate in the login keychain once; `make app` then signs with it and the grant
+(keyed to `app.murmur.mac` + that certificate) survives rebuilds. After switching certificates, or on an ad-hoc build:
+`make regrant` (drops Murmur's stale entries and opens the pane), add Murmur again and restart it.
 
 Insertion pastes into whatever has keyboard focus whenever Accessibility is granted. It does not try to decide
 whether the focus is a text field: web and Electron inputs (Claude, Slack, Notion, browsers) do not report one,
