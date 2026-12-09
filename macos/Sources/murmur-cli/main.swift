@@ -174,6 +174,64 @@ case "clean":
         return 0
     }
 
+case "asr-batch":
+    // asr-batch <ggml model> <lang|auto> <initial prompt or ""> <file with one WAV path per line> -> JSONL on stdout.
+    // Same WhisperEngine and decoding parameters as the app.
+    guard args.count >= 6 else { fail("usage: murmur-cli asr-batch <model.bin> <lang> <prompt> <wavs.txt>") }
+    let wavs = (try String(contentsOfFile: args[5], encoding: .utf8)).split(separator: "\n").map(String.init).filter { !$0.isEmpty }
+    let w = WhisperEngine()
+    for path in wavs {
+        do {
+            let samples = try WAV.read(URL(fileURLWithPath: path))
+            let r = try w.transcribe(samples, modelPath: args[2], language: args[3], prompt: args[4].isEmpty ? nil : args[4])
+            let o: [String: Any] = ["file": path, "text": r.text, "language": r.language, "seconds": r.seconds]
+            out(String(decoding: try JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self))
+        } catch { out(#"{"file":"\#(path)","error":"\#(error.localizedDescription)"}"#) }
+    }
+
+case "clean-batch":
+    // clean-batch <model id under models/> <template> <in.jsonl> -> JSONL on stdout.
+    // In: {id, transcript, appName, bundleID, category, language, terms?}. The context is built as ContextCapture does
+    // (no field text or screen OCR: the history keeps neither); `terms` goes in as one screen line.
+    guard args.count >= 5 else { fail("usage: murmur-cli clean-batch <model id> <template> <in.jsonl>") }
+    let entry: [String: Any] = ["id": args[2], "kind": "llm", "displayName": args[2], "publisher": "", "params": 0,
+                                "languages": "", "license": "", "description": "", "runtime": "llama.cpp", "default": false,
+                                "template": args[3], "promptProfile": "default.v1",
+                                "files": [["name": "model.gguf", "url": "https://localhost/", "bytes": 0, "sha256": ""]]]
+    let model = try! JSONDecoder().decode(ModelEntry.self, from: JSONSerialization.data(withJSONObject: entry))
+    guard model.isInstalled else { fail("not installed: \(model.mainFile.path)") }
+    let rows = (try String(contentsOfFile: args[4], encoding: .utf8)).split(separator: "\n").compactMap {
+        try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+    }
+    runAsync {
+        let server = LlamaServer()
+        let cfg = CleanupConfig(model: model)
+        for j in rows {
+            let cat = j["category"] as? String
+            let kind: String = switch cat {
+                case "messaging", "work_chat", "social": "message"
+                case "email": "email_body"
+                case "notes": "note"
+                case "code": "code"
+                default: "generic"
+            }
+            var ctx = CtxV2()
+            ctx.app = .init(package: j["bundleID"] as? String, label: j["appName"] as? String, category: cat)
+            ctx.field = .init(kind: kind)
+            ctx.language = .init(asr: (j["language"] as? String).flatMap { $0.isEmpty ? nil : $0 })
+            ctx.privacy = .init(level: "full")
+            if let t = j["terms"] as? String, !t.isEmpty {
+                ctx.screen = .init(size: [1512, 982], lines: [.init(text: t, conf: 1.0, box: [0, 0, 1500, 30])])
+            }
+            let c = await Cleaner.run(transcript: j["transcript"] as? String ?? "", ctx: ctx, config: cfg, llm: server)
+            let o: [String: Any] = ["id": j["id"] ?? "", "text": c.text, "action": c.action, "reason": c.reason,
+                                    "seconds": c.llmSeconds, "raw": c.rawOutput ?? ""]
+            out(String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys]), as: UTF8.self))
+        }
+        server.stop()
+        return 0
+    }
+
 default:
     fail("unknown command \(args[1])")
 }
