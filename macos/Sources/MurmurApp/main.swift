@@ -43,7 +43,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let d = Dictation.shared
             if d.isRecording {
                 self.pressStartedRecording = false
-                d.stop()
+                if Date().timeIntervalSince(self.pressAt) < 0.5 {
+                    // Double tap: not a dictation, the user wants to fix the last one.
+                    d.cancel(quiet: true)
+                    CorrectionPanel.shared.show()
+                } else {
+                    d.stop()
+                }
             } else {
                 d.start()
                 self.pressStartedRecording = d.isRecording
@@ -77,12 +83,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Cleanup: \(s.llmModel?.displayName ?? "off")\(d.llm.isRunning ? " · loaded" : "")", action: nil, keyEquivalent: "").isEnabled = false
         if let last = HistoryStore.shared.items.first, !last.text.isEmpty {
             menu.addItem(.separator())
-            let item = NSMenuItem(title: "Copy last: " + String(last.text.prefix(40)) + (last.text.count > 40 ? "…" : ""), action: #selector(copyLast), keyEquivalent: "")
+            let item = NSMenuItem(title: "Copy last: " + String(last.finalText.prefix(40)) + (last.finalText.count > 40 ? "…" : ""), action: #selector(copyLast), keyEquivalent: "")
             item.target = self
             menu.addItem(item)
+            let fix = NSMenuItem(title: "Correct Last Dictation… (double-tap the hotkey)", action: #selector(correctLast), keyEquivalent: "")
+            fix.target = self
+            menu.addItem(fix)
         }
         menu.addItem(.separator())
-        for (title, tab) in [("History…", MainTab.history), ("Models…", .models), ("Settings…", .settings)] {
+        for (title, tab) in [("History…", MainTab.history), ("Dictionary…", .dictionary), ("Models…", .models), ("Settings…", .settings)] {
             let i = NSMenuItem(title: title, action: #selector(openTab(_:)), keyEquivalent: tab == .settings ? "," : "")
             i.target = self
             i.representedObject = tab.rawValue
@@ -93,10 +102,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func toggle() { Dictation.shared.toggle() }
-    @objc func copyLast() { if let t = HistoryStore.shared.items.first?.text { Inserter.copy(t) } }
+    @objc func copyLast() { if let t = HistoryStore.shared.items.first?.finalText { Inserter.copy(t) } }
+    @objc func correctLast() { CorrectionPanel.shared.show() }
     @objc func openTab(_ sender: NSMenuItem) {
         MainWindow.shared.show(tab: MainTab(rawValue: sender.representedObject as? String ?? "") ?? .history)
     }
+}
+
+if CommandLine.arguments.contains("--ax-probe") { DevTools.axProbe() }
+if let i = CommandLine.arguments.firstIndex(of: "--render-ui"), i + 1 < CommandLine.arguments.count {
+    MainActor.assumeIsolated { DevTools.renderUI(to: CommandLine.arguments[i + 1]) }
 }
 
 MainActor.assumeIsolated {

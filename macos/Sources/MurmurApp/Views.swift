@@ -81,7 +81,9 @@ struct HistoryView: View {
     @State private var query = ""
 
     var filtered: [HistoryItem] {
-        query.isEmpty ? store.items : store.items.filter { $0.text.localizedCaseInsensitiveContains(query) || $0.transcript.localizedCaseInsensitiveContains(query) }
+        query.isEmpty ? store.items : store.items.filter {
+            $0.finalText.localizedCaseInsensitiveContains(query) || $0.text.localizedCaseInsensitiveContains(query) || $0.transcript.localizedCaseInsensitiveContains(query)
+        }
     }
 
     var body: some View {
@@ -133,11 +135,12 @@ struct HistoryView: View {
 
     func row(_ it: HistoryItem) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(it.text.isEmpty ? (it.transcript.isEmpty ? "—" : it.transcript) : it.text).lineLimit(2)
+            Text(it.text.isEmpty ? (it.transcript.isEmpty ? "—" : it.transcript) : it.finalText).lineLimit(2)
             HStack(spacing: 6) {
                 Text(it.date, style: .time)
                 if let a = it.appName { Text("· \(a)") }
                 if it.action == "fallback" { Text("· raw").foregroundStyle(.orange) }
+                if it.corrected != nil { Text("· corrected").foregroundStyle(Color.accentColor) }
             }
             .font(.caption).foregroundStyle(.secondary)
         }
@@ -150,13 +153,33 @@ struct HistoryDetail: View {
     @EnvironmentObject var store: HistoryStore
     @State private var player: AVAudioPlayer?
     @State private var retrying = false
+    @State private var correcting = false
+    @State private var learned: Corrections.Learned?
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                Text(item.text.isEmpty ? "(nothing inserted)" : item.text).font(.title3).textSelection(.enabled)
+                if correcting {
+                    CorrectionEditor(item: item, source: "history") { result, _ in
+                        correcting = false
+                        guard let result else { return }
+                        learned = result
+                        if let fresh = store.items.first(where: { $0.id == item.id }) { item = fresh }
+                    }
+                } else {
+                    Text(item.text.isEmpty ? "(nothing inserted)" : item.finalText).font(.title3).textSelection(.enabled)
+                }
+                if let learned, !correcting {
+                    let parts = learned.added.map { "\($0.from) → \($0.to)" + ($0.replace ? "" : " (hint)") }
+                        + learned.demoted.map { "no longer replacing \($0.from) → \($0.to)" }
+                    Label(parts.isEmpty ? "Correction saved as an example." : "Learned: " + parts.joined(separator: ", "), systemImage: "checkmark.seal")
+                        .font(.callout).foregroundStyle(.secondary)
+                }
                 HStack {
-                    Button { Inserter.copy(item.text) } label: { Label("Copy", systemImage: "doc.on.doc") }
+                    Button { Inserter.copy(item.finalText) } label: { Label("Copy", systemImage: "doc.on.doc") }
+                    Button { learned = nil; correcting = true } label: { Label(item.corrected == nil ? "Correct…" : "Edit correction…", systemImage: "pencil") }
+                        .disabled(item.text.isEmpty || correcting)
+                        .help("Fix what was misheard: Murmur remembers the words for the next dictations.")
                     if let url = item.audioURL, FileManager.default.fileExists(atPath: url.path) {
                         Button {
                             if player?.isPlaying == true { player?.stop() } else { player = try? AVAudioPlayer(contentsOf: url); player?.play() }
@@ -170,6 +193,11 @@ struct HistoryDetail: View {
                     Spacer()
                     Button(role: .destructive) { store.delete(item) } label: { Image(systemName: "trash") }
                 }
+                if item.corrected != nil {
+                    GroupBox("Inserted (before your correction)") {
+                        Text(item.text).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
+                    }
+                }
                 GroupBox("Transcript (speech model)") {
                     Text(item.transcript.isEmpty ? "—" : item.transcript).frame(maxWidth: .infinity, alignment: .leading).textSelection(.enabled)
                 }
@@ -181,6 +209,7 @@ struct HistoryDetail: View {
                         meta("Speech", "\(item.asrModel ?? "—") · \(String(format: "%.2f", item.asrSeconds)) s for \(String(format: "%.1f", item.audioSeconds)) s audio")
                         meta("Cleanup", "\(item.llmModel ?? "off") · \(String(format: "%.2f", item.llmSeconds)) s · \(item.action)/\(item.reason)")
                         meta("End of speech → text", String(format: "%.2f s", item.totalSeconds))
+                        if let fixes = item.autoFixes, !fixes.isEmpty { meta("Learned fixes applied", fixes.joined(separator: ", ")) }
                         meta("Screen lines", "\(item.screenLines)")
                         meta("Prompt / guard", "\(item.promptVersion ?? "—") / \(item.guardVersion)")
                         meta("Inserted", item.inserted ? "yes (and copied)" : "copied only" + (item.insertNote.map { " · \($0)" } ?? ""))

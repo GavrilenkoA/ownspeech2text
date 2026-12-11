@@ -24,7 +24,13 @@ struct HistoryItem: Codable, Identifiable, Hashable {
     var insertNote: String?      // why it was only copied: no_accessibility | auto_insert_off
     var audioFile: String?
     var screenLines = 0
+    var autoFixes: [String]?     // learned rules applied to this dictation: "ранер → ранкер"
+    var corrected: String?       // the user's correction of `text` (History, quick panel, or edited in the field)
+    var correctedAt: Date?
 
+    /// What the user wanted: the correction if there is one.
+    var finalText: String { corrected ?? text }
+    var autoFixIDs: [String] { (autoFixes ?? []).compactMap { $0.components(separatedBy: " → ").first }.map(Corrections.key) }
     var words: Int { text.split(whereSeparator: { $0.isWhitespace }).count }
     var audioURL: URL? { audioFile.map { Paths.history.appendingPathComponent($0) } }
 }

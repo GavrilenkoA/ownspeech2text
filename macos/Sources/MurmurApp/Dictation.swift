@@ -23,6 +23,7 @@ final class Dictation: ObservableObject {
     let llm = LlamaServer()
     private let recorder = AudioRecorder()
     private var focus = FocusSnapshot()
+    private var focusElement: AXUIElement?
     private var screenTask: Task<(CtxV2.Screen, [Int]?)?, Never>?
     /// Language Whisper reported last time: the guess for "Dictation language" in the prefilled prompt when the
     /// setting is Auto-detect (a wrong guess only costs re-reading the prompt from that line on).
@@ -49,7 +50,9 @@ final class Dictation: ObservableObject {
             Permissions.requestMicrophone { _ in }
             show(.done("Allow microphone access", ok: false)); return
         }
-        focus = Permissions.accessibility ? ContextCapture.snapshot() : FocusSnapshot()
+        // What the user did to the previous dictation in its field is read before anything new lands there.
+        EditWatcher.shared.finish("next dictation")
+        (focus, focusElement) = Permissions.accessibility ? ContextCapture.snapshotWithElement() : (FocusSnapshot(), nil)
         if focus.appName == nil, let app = NSWorkspace.shared.frontmostApplication {
             focus.appName = app.localizedName; focus.bundleID = app.bundleIdentifier; focus.pid = app.processIdentifier
         }
@@ -78,7 +81,7 @@ final class Dictation: ObservableObject {
         if s.llmModel?.isInstalled == true, !focus.isPassword {
             let snap = focus, task = screenTask, level = s.contextLevel, cfg = s.cleanupConfig
             let lang = s.language == "auto" ? lastLanguage : s.language
-            let dictionary = CtxV2.User.entries(s.vocabulary)
+            let dictionary = Corrections.dictionary(vocabulary: s.vocabulary, rules: DictionaryStore.shared.rules)
             Task.detached { [llm] in
                 let screen = await task?.value
                 let ctx = ContextCapture.build(snap, screen: screen ?? nil, language: lang, level: level, dictionary: dictionary)
@@ -87,11 +90,17 @@ final class Dictation: ObservableObject {
         }
     }
 
-    func cancel() {
+    func cancel(quiet: Bool = false) {
         guard isRecording else { return }
         recorder.stop()
         screenTask?.cancel()
-        show(.done("Cancelled", ok: false))
+        if quiet { phase = .idle; HUD.shared.hide() } else { show(.done("Cancelled", ok: false)) }
+    }
+
+    /// A short message in the pill while nothing is being dictated ("Learned: тритоне → Triton").
+    func notify(_ text: String, ok: Bool = true) {
+        guard !isRecording, !isBusy else { return }
+        show(.done(text, ok: ok), seconds: 2.8)
     }
 
     func stop() {
@@ -112,6 +121,11 @@ final class Dictation: ObservableObject {
         let focus = self.focus
         let screenTask = self.screenTask
         let autoInsert = s.autoInsert, restore = s.restoreClipboard, keepAudio = s.keepAudio
+        // What the user's corrections taught (Corrections.swift): terms for Whisper and the cleanup prompt, and
+        // the misheard forms to replace.
+        let rules = DictionaryStore.shared.rules
+        let prompt = Corrections.whisperPrompt(vocabulary: vocab, rules: rules)
+        let dictionary = Corrections.dictionary(vocabulary: vocab, rules: rules)
 
         Task.detached { [whisper, llm] in
             var item = HistoryItem(appName: focus.appName, bundleID: focus.bundleID, category: focus.category,
@@ -121,8 +135,9 @@ final class Dictation: ObservableObject {
             item.llmModel = cfg.model?.id
             item.promptVersion = cfg.model?.promptProfile
             do {
-                let r = try whisper.transcribe(samples, modelPath: asr.mainFile.path, language: lang, prompt: vocab.isEmpty ? nil : vocab)
+                let r = try whisper.transcribe(samples, modelPath: asr.mainFile.path, language: lang, prompt: prompt.isEmpty ? nil : prompt)
                 item.transcript = r.text
+                let heard = Corrections.apply(rules, to: r.text)
                 item.language = r.language
                 if !r.language.isEmpty { await MainActor.run { Dictation.shared.lastLanguage = r.language } }
                 item.asrSeconds = r.seconds
@@ -130,10 +145,15 @@ final class Dictation: ObservableObject {
                 // OCR has had the whole recording to finish; do not wait long for it.
                 let screen = await Self.withTimeout(1.5) { await screenTask?.value }
                 let ctx = ContextCapture.build(focus, screen: screen ?? nil, language: r.language, level: level,
-                                               dictionary: CtxV2.User.entries(vocab))
+                                               dictionary: dictionary)
                 item.screenLines = ctx.screen?.lines?.count ?? 0
-                let c = await Cleaner.run(transcript: r.text, ctx: ctx, config: cfg, llm: llm)
-                item.text = c.text
+                let c = await Cleaner.run(transcript: heard.text, ctx: ctx, config: cfg, llm: llm)
+                // Again on the result: the cleanup model can write the misheard form back.
+                let out = Corrections.apply(rules, to: c.text)
+                item.text = out.text
+                var fixes: [String] = []
+                for a in heard.applied + out.applied where !fixes.contains("\(a.from) → \(a.to)") { fixes.append("\(a.from) → \(a.to)") }
+                if !fixes.isEmpty { item.autoFixes = fixes }
                 item.action = c.action
                 item.reason = c.reason
                 item.llmSeconds = c.llmSeconds
@@ -172,6 +192,8 @@ final class Dictation: ObservableObject {
         }
         item.totalSeconds = Date().timeIntervalSince(stopAt)
         HistoryStore.shared.add(item)
+        DictionaryStore.shared.noteApplied(item.autoFixIDs)
+        if canPaste && !focus.isPassword && !focus.denylisted { EditWatcher.shared.watch(item, element: focusElement, app: focus.appName) }
         let note = item.action == "accept" ? "" : item.action == "fallback" ? " · raw transcript" : ""
         if canPaste {
             show(.done("Inserted" + note, ok: true))
@@ -184,11 +206,11 @@ final class Dictation: ObservableObject {
         }
     }
 
-    private func show(_ p: DictationPhase) {
+    private func show(_ p: DictationPhase, seconds: Double = 1.6) {
         phase = p
         HUD.shared.show()
         resultTimer?.invalidate()
-        resultTimer = Timer.scheduledTimer(withTimeInterval: 1.6, repeats: false) { _ in
+        resultTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { _ in
             Task { @MainActor in
                 if case .done = Dictation.shared.phase {
                     Dictation.shared.phase = .idle
@@ -212,10 +234,18 @@ final class Dictation: ObservableObject {
     func retry(_ item: HistoryItem) async -> HistoryItem {
         var it = item
         let cfg = Settings.shared.cleanupConfig
+        let rules = DictionaryStore.shared.rules
         var ctx = CtxV2(app: .init(package: item.bundleID, label: item.appName, category: item.category))
         ctx.language = .init(asr: item.language)
-        let c = await Cleaner.run(transcript: item.transcript, ctx: ctx, config: cfg, llm: llm)
-        it.text = c.text; it.action = c.action; it.reason = c.reason; it.llmSeconds = c.llmSeconds
+        let dictionary = Corrections.dictionary(vocabulary: Settings.shared.vocabulary, rules: rules)
+        if !dictionary.isEmpty { ctx.user = .init(dictionary: dictionary) }
+        let heard = Corrections.apply(rules, to: item.transcript)
+        let c = await Cleaner.run(transcript: heard.text, ctx: ctx, config: cfg, llm: llm)
+        let out = Corrections.apply(rules, to: c.text)
+        it.text = out.text; it.action = c.action; it.reason = c.reason; it.llmSeconds = c.llmSeconds
+        var fixes: [String] = []
+        for a in heard.applied + out.applied where !fixes.contains("\(a.from) → \(a.to)") { fixes.append("\(a.from) → \(a.to)") }
+        it.autoFixes = fixes.isEmpty ? nil : fixes
         it.llmModel = cfg.model?.id
         HistoryStore.shared.update(it)
         return it

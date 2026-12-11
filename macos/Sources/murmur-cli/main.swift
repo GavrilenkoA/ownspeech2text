@@ -11,6 +11,13 @@ import MurmurCore
 //   murmur-cli pipeline <audio> [lang]          transcribe + clean, with timings
 //   murmur-cli ocr <image>                      Vision OCR lines
 //   murmur-cli models                           catalog with install state
+//   murmur-cli corrections diff "<inserted>" "<corrected>"   what a correction teaches (kinds, rules)
+//   murmur-cli corrections add <history item.json> "<corrected>"   correct a dictation as the app does (rules + example)
+//   murmur-cli corrections apply "<text>"       the learned rules on a text
+//   murmur-cli corrections rules                the learned rules (dictionary.json)
+//   murmur-cli corrections prompt "<vocabulary>"   the speech model's initial prompt with the learned terms
+//   murmur-cli corrections eval [--asr]         leave-one-out WER over the corrected dictations
+//   murmur-cli corrections export <dir>         fine-tuning data: asr.jsonl (audio, text) + cleanup.jsonl (SFT rows)
 
 let args = CommandLine.arguments
 func fail(_ s: String) -> Never { FileHandle.standardError.write((s + "\n").data(using: .utf8)!); exit(1) }
@@ -96,8 +103,71 @@ func selftest(_ prompts: String) -> Int32 {
     let dv = OutputGuard.guardOutput(transcript: "проверь статус в тритоне и орсид", output: "Проверь статус в Triton и ORCID.",
                                      ctx: { var c = dctx; c.user = .init(dictionary: ["Triton", "ORCID"]); return c }())
     if dv.action == .accept { passed += 1 } else { failed += 1; out("FAIL dictionary guard: \(dv.action.rawValue)/\(dv.reason)") }
+    let (cp, cf) = correctionsSelftest()
+    passed += cp; failed += cf
     out("selftest: \(passed) passed, \(failed) failed")
     return failed == 0 ? 0 : 1
+}
+
+/// Learning from corrections (Corrections.swift), with a fixed word list instead of the system dictionary.
+func correctionsSelftest() -> (Int, Int) {
+    var passed = 0, failed = 0
+    func check(_ name: String, _ got: String, _ want: String) {
+        if got == want { passed += 1 } else { failed += 1; out("FAIL corrections \(name)\n  want: \(want)\n  got:  \(got)") }
+    }
+    let words: Set<String> = ["я", "запустил", "на", "у", "нас", "упал", "маржа", "маржу", "процентов", "сделал", "реализовал", "это",
+                              "можно", "посмотреть", "зашёл", "в", "сервис", "по", "этому", "поэтому", "поводу", "тритоне", "делал",
+                              "все", "всё", "готово", "factor", "service", "и", "много", "раннер", "фактор", "напиши", "вообще", "ну"]
+    let lex = Lexicon { w, _ in words.contains(w.lowercased()) }
+    func show(_ a: String, _ b: String) -> String {
+        Corrections.diff(original: a, corrected: b, lexicon: lex).map { "\($0.from)>\($0.to):\($0.kind.rawValue)/\($0.action.rawValue)" }.joined(separator: " | ")
+    }
+    check("misheard terms", show("я запустил кат буст на тритоне", "Я запустил CatBoost на Triton."),
+          "я>Я:casing/none | кат буст>CatBoost:misheard/replace | тритоне>Triton:misheard/replace")
+    check("non-word source", show("у нас ранер упал", "у нас ранкер упал"), "ранер>ранкер:misheard/replace")
+    check("word form", show("маржа 30 процентов", "маржу 30 процентов"), "маржа>маржу:form/none")
+    check("rewording", show("я сделал это", "я реализовал это"), "сделал>реализовал:wording/none")
+    check("ordinary words that sound alike", show("я делал это", "я сделал это"), "делал>сделал:misheard/none")
+    check("sentence capital", show("можно посмотреть. все готово", "Можно посмотреть. Всё готово"), "можно>Можно:casing/none | все>Всё:casing/none")
+    check("capital inside a sentence", show("я запустил catboost", "я запустил CatBoost"), "catboost>CatBoost:spelling/replace")
+    check("joined words", show("аб тест и нейро ранкер", "АБ-тест и нейроранкер"), "аб тест>АБ-тест:spelling/replace | нейро ранкер>нейроранкер:spelling/replace")
+    check("ordinary joined words", show("по этому я", "поэтому я"), "по этому>поэтому:spelling/none")
+    check("word inside a name", show("зашёл в Factor сервис", "зашёл в Factor Service"), "Factor сервис>Factor Service:misheard/replace")
+    check("two words of one name", show("зашёл в фактор сервис", "зашёл в Factor Service"), "фактор сервис>Factor Service:misheard/replace")
+    check("acronym heard as letters", show("это эм эл", "это ML"), "эм эл>ML:wording/hint")
+    check("dropped filler", show("Ну вообще как тебе идея", "Вообще, как тебе идея?"), "Ну>:delete/none | вообще>Вообще:casing/none")
+    check("name in a phrase", show("напиши тимуру галееву", "напиши Тимуру Галиеву"), "тимуру>Тимуру:spelling/replace | галееву>Галиеву:misheard/replace")
+    check("name with a filler word", show("зашёл в фактор сервис и дженкинс", "зашёл в Factor Service и Jenkins"),
+          "фактор сервис>Factor Service:misheard/replace | дженкинс>Jenkins:misheard/replace")
+    check("latin name", show("посмотри Twinbee", "посмотри Twinby"), "Twinbee>Twinby:misheard/replace")
+    check("moved word", show("сделаю сегодня вечером", "сделаю завтра утром, а не сегодня").contains("сегодня>сегодня") ? "bad" : "ok", "ok")
+
+    var rules: [CorrectionRule] = []
+    for (a, b) in [("кат буст на тритоне", "CatBoost на Triton"), ("ранер упал", "ранкер упал"), ("тимур галеев", "Тимур Галиев")] {
+        _ = Corrections.learn(Corrections.diff(original: a, corrected: b, lexicon: lex), into: &rules, source: "edit")
+    }
+    check("rules learned", rules.map { "\($0.from)>\($0.to)" }.joined(separator: " | "),
+          "кат буст>CatBoost | тритоне>Triton | ранер>ранкер | галеев>Галиев")
+    let ap = Corrections.apply(rules, to: "Ранеров много, кат-буст в тритоне, катбуст у Тритона. Спроси Тимура Галеева про ранер.")
+    check("rules applied", ap.text, "Ранкеров много, CatBoost в Triton, CatBoost у Triton. Спроси Тимура Галиева про ранкер.")
+    check("rules untouched text", Corrections.apply(rules, to: "Тритоновый ранерный катбустер").text, "Тритоновый ранерный катбустер")
+    check("whisper prompt", Corrections.whisperPrompt(vocabulary: "Triton, Jenkins", rules: rules), "Triton, Jenkins, Галиев, ранкер, CatBoost")  // most recent first
+    check("whisper prompt without repeats", Corrections.whisperPrompt(vocabulary: "Нейроранкер, статус Ready", rules: [
+        CorrectionRule(from: "nira ranker", to: "нейроранкера"), CorrectionRule(from: "рейде", to: "Ready"), CorrectionRule(from: "тритоне", to: "Triton")]),
+          "Нейроранкер, статус Ready, Triton")
+    // The user changes a rule's output back: the rule becomes a hint.
+    var r2 = [CorrectionRule(from: "раннер", to: "ранкер")]
+    let applied = Corrections.apply(r2, to: "упал раннер на CI")
+    let back = Corrections.learn(Corrections.diff(original: applied.text, corrected: "упал раннер на CI", lexicon: lex), into: &r2,
+                                 source: "edit", appliedIDs: applied.applied.map(\.id))
+    check("revert demotes", "\(applied.text) | \(back.demoted.count) | \(r2.count) | \(r2[0].replace)", "упал ранкер на CI | 1 | 1 | false")
+    check("hint rule does not replace", Corrections.apply(r2, to: "упал раннер").text, "упал раннер")
+    let loc = Corrections.locate("привет мир как дела", in: "Ранее было так. Привет, мирр, как дела? И ещё что-то дописал")
+    check("locate in field", "\(loc?.segment ?? "nil") | \(loc?.cost ?? -1)", "Привет, мирр, как дела? | 1")
+    check("locate missing", "\(Corrections.locate("совсем другой текст", in: "ничего общего тут нет") == nil)", "true")
+    let we = Corrections.wordErrors(ref: "Я запустил CatBoost, всё ок", hyp: "я запустил кат буст все ок")
+    check("word errors", "\(we.errors)/\(we.words)", "2/5")
+    return (passed, failed)
 }
 
 func runAsync(_ body: @escaping @Sendable () async -> Int32) -> Never {
@@ -108,7 +178,7 @@ func runAsync(_ body: @escaping @Sendable () async -> Int32) -> Never {
     exit(code)
 }
 
-guard args.count >= 2 else { fail("usage: murmur-cli selftest|guard|render|transcribe|clean|pipeline|ocr|models …") }
+guard args.count >= 2 else { fail("usage: murmur-cli selftest|guard|render|transcribe|clean|pipeline|ocr|models|corrections …") }
 
 switch args[1] {
 case "selftest":
@@ -248,6 +318,113 @@ case "clean-batch":
         }
         server.stop()
         return 0
+    }
+
+case "corrections":
+    guard args.count >= 3 else { fail("usage: murmur-cli corrections diff|apply|rules|eval|export …") }
+    let rules = CorrectionFiles.loadRules()
+    func auto(_ a: String, _ b: String) -> [CorrectionEdit] { Corrections.diff(original: a, corrected: b).filter { $0.action != .none } }
+    func pct(_ e: Int, _ n: Int) -> String { String(format: "%.2f%%", 100 * Double(e) / Double(max(1, n))) }
+    switch args[2] {
+    case "diff":
+        guard args.count >= 5 else { fail("usage: murmur-cli corrections diff \"<inserted>\" \"<corrected>\"") }
+        for e in Corrections.diff(original: args[3], corrected: args[4]) {
+            out("\(e.kind.rawValue.padding(toLength: 9, withPad: " ", startingAt: 0)) \(e.action.rawValue.padding(toLength: 8, withPad: " ", startingAt: 0)) \(String(format: "%.2f", e.similarity))  \(e.from.isEmpty ? "∅" : e.from) → \(e.to.isEmpty ? "∅" : e.to)")
+        }
+    case "add":
+        // The scripted form of History → Correct: learn the ticked-by-default changes, keep the dictation and its audio.
+        guard args.count >= 5, let d = FileManager.default.contents(atPath: args[3]),
+              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+              let id = (j["id"] as? String).flatMap(UUID.init(uuidString:)), let text = j["text"] as? String else {
+            fail("usage: murmur-cli corrections add <history item.json> \"<corrected>\"")
+        }
+        var all = rules
+        let edits = auto(text, args[4])
+        let learned = Corrections.learn(edits, into: &all, source: "edit")
+        CorrectionFiles.saveRules(all)
+        var e = CorrectionEvent(id: id, source: "history", transcript: j["transcript"] as? String ?? "", text: text, corrected: args[4])
+        e.appName = j["appName"] as? String; e.bundleID = j["bundleID"] as? String; e.category = j["category"] as? String
+        e.language = j["language"] as? String; e.asrModel = j["asrModel"] as? String; e.llmModel = j["llmModel"] as? String
+        e.audioSeconds = j["audioSeconds"] as? Double ?? 0
+        e.edits = edits
+        let audio = (j["audioFile"] as? String).map { URL(fileURLWithPath: args[3]).deletingLastPathComponent().appendingPathComponent($0) }
+        CorrectionFiles.save(e, audio: audio)
+        out("learned: " + (learned.added.isEmpty ? "nothing" : learned.added.map { "\($0.from) → \($0.to)" }.joined(separator: ", ")))
+    case "apply":
+        let r = Corrections.apply(rules, to: args.count > 3 ? args[3] : "")
+        out(r.text)
+        for a in r.applied { out("  \(a.from) → \(a.to)") }
+    case "prompt":
+        // The speech model's initial prompt for a Settings vocabulary plus what was learned.
+        out(Corrections.whisperPrompt(vocabulary: args.count > 3 ? args[3] : "", rules: rules))
+    case "rules":
+        for r in rules.sorted(by: { $0.lastSeen > $1.lastSeen }) {
+            out("\(r.replace ? "replace" : "hint   ") ×\(r.count) applied \(r.applied)  \(r.from) → \(r.to)  [\(r.source)]")
+        }
+        out("\(rules.count) rules; Whisper prompt adds: \(Corrections.terms(rules).joined(separator: ", "))")
+    case "eval":
+        // Leave-one-out: each corrected dictation is scored with the rules learned from all the others, so the
+        // number says what corrections do for text they have not seen. "own rules" is the upper bound.
+        let events = CorrectionFiles.loadEvents()
+        guard !events.isEmpty else { fail("no corrections yet in \(Paths.corrections.path)") }
+        let asr = args.contains("--asr")
+        let vocab = UserDefaults(suiteName: "app.murmur.mac")?.string(forKey: "vocabulary") ?? ""
+        let engine = WhisperEngine()
+        let model = asr ? installed("asr") : nil
+        if asr && model == nil { fail("no speech model installed") }
+        var base = 0, loo = 0, own = 0, n = 0, asrBase = 0, asrLoo = 0, asrN = 0, fired = 0
+        var all: [CorrectionRule] = []
+        for e in events { _ = Corrections.learn(auto(e.text, e.corrected), into: &all, source: "eval") }
+        for e in events {
+            var others: [CorrectionRule] = []
+            for o in events where o.id != e.id { _ = Corrections.learn(auto(o.text, o.corrected), into: &others, source: "eval") }
+            let w = Corrections.wordErrors(ref: e.corrected, hyp: e.text)
+            let l = Corrections.apply(others, to: e.text)
+            base += w.errors; n += w.words
+            loo += Corrections.wordErrors(ref: e.corrected, hyp: l.text).errors
+            own += Corrections.wordErrors(ref: e.corrected, hyp: Corrections.apply(all, to: e.text).text).errors
+            fired += l.applied.isEmpty ? 0 : 1
+            if let model, let url = e.audioURL, let samples = try? WAV.read(url) {
+                let lang = e.language?.isEmpty == false ? e.language! : "auto"
+                let plain = try engine.transcribe(samples, modelPath: model.mainFile.path, language: lang, prompt: vocab.isEmpty ? nil : vocab)
+                let prompt = Corrections.whisperPrompt(vocabulary: vocab, rules: others)
+                let taught = try engine.transcribe(samples, modelPath: model.mainFile.path, language: lang, prompt: prompt.isEmpty ? nil : prompt)
+                asrBase += Corrections.wordErrors(ref: e.corrected, hyp: plain.text).errors
+                asrLoo += Corrections.wordErrors(ref: e.corrected, hyp: Corrections.apply(others, to: taught.text).text).errors
+                asrN += w.words
+            }
+        }
+        out("\(events.count) corrected dictations, \(n) words, \(all.count) rules")
+        out("as inserted              WER \(pct(base, n))  (\(base) errors)")
+        out("+ rules from the others  WER \(pct(loo, n))  (\(loo) errors; rules fired on \(fired) dictations)")
+        out("+ own rules too          WER \(pct(own, n))  (\(own) errors)")
+        if asrN > 0 {
+            out("re-transcribed, Settings vocabulary only           WER \(pct(asrBase, asrN))  (\(asrBase) errors, \(asrN) words)")
+            out("re-transcribed, + terms and rules from the others  WER \(pct(asrLoo, asrN))  (\(asrLoo) errors)")
+        }
+    case "export":
+        guard args.count >= 4 else { fail("usage: murmur-cli corrections export <dir>") }
+        let dir = URL(fileURLWithPath: args[3])
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        func line(_ o: [String: Any]) -> String { String(decoding: try! JSONSerialization.data(withJSONObject: o, options: [.sortedKeys, .withoutEscapingSlashes]), as: UTF8.self) }
+        var asr: [String] = [], sft: [String] = []
+        for e in CorrectionFiles.loadEvents() {
+            if let a = e.audioURL {
+                asr.append(line(["id": e.id.uuidString, "audio": a.path, "text": e.corrected, "hyp": e.transcript,
+                                 "language": e.language ?? "", "seconds": e.audioSeconds]))
+            }
+            // The row format of ml/data (ml/train/render_data.py): transcript -> target under a ctx v2 context.
+            sft.append(line(["id": "corr-\(e.id.uuidString.lowercased())", "lang": e.language ?? "", "category": e.category ?? "default",
+                             "source": "user_correction", "split": "train", "transcript": e.transcript, "target": e.corrected,
+                             "ctx": ["v": 2, "app": ["package": e.bundleID ?? "", "label": e.appName ?? "", "category": e.category ?? "default"],
+                                     "language": ["asr": e.language ?? ""], "privacy": ["level": "app_only", "reason": "user_setting"]],
+                             "meta": ["origin": e.source, "asr_model": e.asrModel ?? "", "inserted": e.text]]))
+        }
+        try (asr.joined(separator: "\n") + "\n").write(to: dir.appendingPathComponent("asr.jsonl"), atomically: true, encoding: .utf8)
+        try (sft.joined(separator: "\n") + "\n").write(to: dir.appendingPathComponent("cleanup.jsonl"), atomically: true, encoding: .utf8)
+        out("\(asr.count) rows with audio -> \(dir.appendingPathComponent("asr.jsonl").path)\n\(sft.count) rows -> \(dir.appendingPathComponent("cleanup.jsonl").path)")
+    default:
+        fail("unknown corrections command \(args[2])")
     }
 
 default:

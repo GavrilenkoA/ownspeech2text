@@ -26,7 +26,16 @@ enum ContextCapture {
     static let denylist: Set<String> = ["com.1password.1password", "com.agilebits.onepassword7", "com.apple.keychainaccess",
                                         "com.bitwarden.desktop", "com.apple.passwords", "com.lastpass.lastpassmacdesktop"]
 
-    static func snapshot() -> FocusSnapshot {
+    static func snapshot() -> FocusSnapshot { snapshotWithElement().0 }
+
+    /// The snapshot and the focused element itself (EditWatcher reads the field again after the text is pasted).
+    static func snapshotWithElement() -> (FocusSnapshot, AXUIElement?) {
+        var focused: AXUIElement?
+        let s = snapshot(&focused)
+        return (s, focused)
+    }
+
+    private static func snapshot(_ focused: inout AXUIElement?) -> FocusSnapshot {
         var s = FocusSnapshot()
         guard let app = NSWorkspace.shared.frontmostApplication else { return s }
         s.pid = app.processIdentifier
@@ -40,6 +49,7 @@ enum ContextCapture {
         AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         AXUIElementSetMessagingTimeout(appEl, 0.25)
         guard let el: AXUIElement = attr(appEl, kAXFocusedUIElementAttribute) else { return s }
+        focused = el
         AXUIElementSetMessagingTimeout(el, 0.25)
         let role: String? = attr(el, kAXRoleAttribute)
         let subrole: String? = attr(el, kAXSubroleAttribute)

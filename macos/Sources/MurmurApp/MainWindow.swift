@@ -3,12 +3,13 @@ import MurmurCore
 import SwiftUI
 
 enum MainTab: String, CaseIterable, Identifiable {
-    case setup, history, dashboard, models, settings
+    case setup, history, dictionary, dashboard, models, settings
     var id: String { rawValue }
     var title: String {
         switch self {
         case .setup: return "Setup"
         case .history: return "History"
+        case .dictionary: return "Dictionary"
         case .dashboard: return "Dashboard"
         case .models: return "Models"
         case .settings: return "Settings"
@@ -18,6 +19,7 @@ enum MainTab: String, CaseIterable, Identifiable {
         switch self {
         case .setup: return "checklist"
         case .history: return "clock.arrow.circlepath"
+        case .dictionary: return "character.book.closed"
         case .dashboard: return "chart.bar.xaxis"
         case .models: return "cpu"
         case .settings: return "gearshape"
@@ -49,6 +51,7 @@ final class MainWindow: NSObject, NSWindowDelegate {
                 .environmentObject(nav)
                 .environmentObject(Settings.shared)
                 .environmentObject(HistoryStore.shared)
+                .environmentObject(DictionaryStore.shared)
                 .environmentObject(ModelManager.shared)
                 .environmentObject(Dictation.shared))
             w.center()
@@ -78,6 +81,7 @@ struct MainView: View {
             switch nav.tab {
             case .setup: SetupView()
             case .history: HistoryView()
+            case .dictionary: DictionaryView()
             case .dashboard: DashboardView()
             case .models: ModelsView()
             case .settings: SettingsView()

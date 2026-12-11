@@ -12,9 +12,59 @@ No network traffic except model downloads from Hugging Face.
 | Push-to-talk | hold **Right Option ⌥**, release to insert |
 | Hands-free | tap Right Option, speak, tap again |
 | Cancel | Esc |
+| Correct the last dictation | double-tap the key (or fix the text right in the field) |
 
-The key can be changed to Right Command or Fn in Settings. The menu bar icon (waveform) opens History, Models and
-Settings; the pill at the bottom of the screen shows the level while recording and can be clicked to stop.
+The key can be changed to Right Command or Fn in Settings. The menu bar icon (waveform) opens History, Dictionary,
+Models and Settings; the pill at the bottom of the screen shows the level while recording and can be clicked to stop.
+
+## Learning from your corrections
+
+Fix a misheard word once and Murmur keeps it in mind. Three ways to correct, all feeding the same memory:
+
+- **In the field**, right after the text is pasted: just edit it. Murmur reads the field again through Accessibility
+  (`EditWatcher.swift`), finds the dictation in it and learns the fix; the pill says "Learned: тритоне → Triton".
+- **Double-tap the hotkey**: a small window with the last dictation; ⌘↩ saves, the corrected text goes to the clipboard.
+- **History → Correct…** for any earlier dictation.
+
+`Corrections.diff` aligns the inserted text with the corrected one and classifies every change: *misheard*
+("тритоне" → "Triton", "ранер" → "ранкер": sounds alike by the guard's phonetic key), *spelling* ("catboost" →
+"CatBoost", "аб тест" → "АБ-тест"), *word form* ("маржа" → "маржу"), *rewording*, sentence capitals. Misheard and
+spelling changes become a rule when the target is a term (another script, capitals, not in the system spelling
+dictionary) or the source is not a word at all; fixes between ordinary words ("делал" → "сделал") depend on the
+sentence and are not generalised. In History and the panel every change is listed with a tick that can be flipped.
+
+A rule then works on every dictation (Dictionary tab: switch per rule, delete, add by hand):
+
+1. its target joins the Settings vocabulary in Whisper's initial prompt (soft bias);
+2. the heard form is replaced in the transcript and again in the final text, in any Russian case form ("катбустом"
+   taught, "катбуста" fixed; "ранеров" → "ранкеров"), so it works with cleanup off and survives the cleanup model;
+3. the target goes to the cleanup prompt as `User's dictionary`, and the guard allows it.
+
+A replacement the user undoes switches itself to "hint only" (1 and 3). A common word fixed inside a name is learned
+with the name ("Factor сервис" → "Factor Service"), never alone.
+
+Every corrected dictation is also copied with its audio to `corrections/` in the data folder, outside the history
+retention: the material for fine-tuning and the first references that were really checked by the user.
+
+```bash
+murmur-cli corrections diff "<inserted>" "<corrected>"   # what a correction teaches
+murmur-cli corrections rules | apply "<text>" | prompt "<vocabulary>"
+murmur-cli corrections eval [--asr]     # leave-one-out WER: each correction scored with rules from the others
+murmur-cli corrections export <dir>     # asr.jsonl (audio, corrected text) + cleanup.jsonl (ml/data rows for SFT)
+```
+
+Measured on real dictations from the History (sandbox copy; one dictation per term corrected the way a user would:
+катбустом → CatBoost, Тритоне → Triton, Фактор сервис → Factor Service, …; then 7 *other* dictations with those terms):
+
+| Whisper's prompt | term right from Whisper | after the learned rules |
+|---|---|---|
+| none | 0 / 7 | 7 / 7 |
+| only the terms learned from the 5 corrections | 5 / 7 | 6 / 7 (a new variant, "CutBoost", needs its own correction) |
+| the hand-written Settings vocabulary | 7 / 7 | 7 / 7 |
+
+Not measured yet: the effect over weeks of real use (`corrections eval` reports it once corrections accumulate), and
+fine-tuning itself. The plan for it: Whisper LoRA on `asr.jsonl` and cleanup SFT on `cleanup.jsonl` (`ml/train`) once
+there are a few hundred corrected dictations; until then rules and prompts carry the corrections.
 
 ## Build and run
 
@@ -56,7 +106,8 @@ and ⌘V on something that is not editable does nothing. The text is always left
 | Prompt: `prompts/render.py` (ctx v2, default.v1) | `PromptRenderer.swift`, byte-exact port, checked against `prompts/examples/ctxv2_*` goldens |
 | Output guard: `prompts/guard.py` | `Guard.swift`, port of guard.v1.1, checked against `guard.py` on 6,341 cases |
 | Insert via accessibility + clipboard | Pasteboard + synthetic ⌘V; the text also stays on the clipboard (optional restore) |
-| History (1 week), Dashboard, Model hub with Benchmark, Settings | Same four screens in one window (SwiftUI) + Setup |
+| History (1 week), Dashboard, Model hub with Benchmark, Settings | Same four screens in one window (SwiftUI) + Setup + Dictionary |
+| — | Learning from corrections (`Corrections.swift`, `EditWatcher.swift`): rules, Whisper prompt, examples with audio |
 | Model catalog (`core/catalog`) | `Resources/catalog.json`: the same pinned LLM GGUFs + whisper.cpp ggml models, sha256-verified |
 
 Shared with the Android app without copies: `prompts/system/*.md` and `prompts/tones/tones.v1.json` are copied into
@@ -74,8 +125,10 @@ macos/
   Makefile                      prompts / build / app / install / selftest / guard-diff
   Sources/CWhisper              module map for Homebrew whisper.cpp + ggml
   Sources/MurmurCore            engines and the prompt pipeline (no UI): Text, Context, PromptRenderer, Guard,
-                                Catalog + downloader, WhisperEngine, LlamaServer, Audio, ScreenOCR, Cleaner
-  Sources/MurmurApp             menu bar app: hotkey, HUD, context capture, insertion, history, views
+                                Catalog + downloader, WhisperEngine, LlamaServer, Audio, ScreenOCR, Cleaner,
+                                Corrections (diff, rules, files)
+  Sources/MurmurApp             menu bar app: hotkey, HUD, context capture, insertion, history, views,
+                                Dictionary (store + tab), Correction (editor + quick panel), EditWatcher, DevTools
   Sources/murmur-cli            headless checks (see below)
   Support/Info.plist
   tools/guard_diff.py           Swift guard vs prompts/guard.py
@@ -84,7 +137,9 @@ macos/
 ## Verification
 
 ```bash
-make selftest     # ctx v2 + full-prompt goldens (qwen3.5, lfm3) byte-exact, guard contract cases
+make selftest     # ctx v2 + full-prompt goldens (qwen3.5, lfm3) byte-exact, guard contract cases, corrections
+open -n -g build/Murmur.app --args --ax-probe            # can Murmur read the focused field? -> logs/corrections.log
+open -n -g build/Murmur.app --args --render-ui <dir>     # the correction screens as PNG, sample text
 make guard-diff   # Swift guard vs prompts/guard.py on every ctx v2 eval row x 17 output perturbations
 .build/release/murmur-cli pipeline speech.wav     # whisper + cleanup on a file, with timings
 .build/release/murmur-cli clean "…" ../prompts/examples/ctxv2_chat_ru.input.json
@@ -103,7 +158,9 @@ Measured on this machine (M-series, 48 GB) with the default models:
 | Cleanup with screen context (golden chat) | 1.49 s cold, 0.23 s warm (prompt prefix cached); «галеев» → «Галиев» from the screen |
 
 Not verified here (needs a person at the Mac): the hotkey, HUD, Accessibility reading and pasting in real apps,
-Screen Recording capture, microphone capture in the app, the SwiftUI screens.
+Screen Recording capture, microphone capture in the app, the SwiftUI screens. Of the corrections: learning, rules and
+the screens are checked (`selftest`, the table above, `--render-ui`); the Claude desktop input gives its text to
+`--ax-probe`; a full pass of the in-field watcher and the double-tap panel with a real dictation is not.
 
 ### Accuracy on real dictations (`tools/eval`)
 

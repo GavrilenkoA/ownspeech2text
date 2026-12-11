@@ -10,6 +10,7 @@ public enum Paths {
     public static var models: URL { dir("models") }
     public static var history: URL { dir("history") }
     public static var logs: URL { dir("logs") }
+    public static var corrections: URL { dir("corrections") }
     static func dir(_ name: String) -> URL {
         let u = support.appendingPathComponent(name)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)

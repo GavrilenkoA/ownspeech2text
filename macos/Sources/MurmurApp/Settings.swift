@@ -44,6 +44,7 @@ final class Settings: ObservableObject {
     @Published var preferences: String { didSet { d.set(preferences, forKey: "preferences") } }
     @Published var styleOverrides: [String: String] { didSet { d.set(styleOverrides, forKey: "styleOverrides") } }
     @Published var vocabulary: String { didSet { d.set(vocabulary, forKey: "vocabulary") } }
+    @Published var learnFromEdits: Bool { didSet { d.set(learnFromEdits, forKey: "learnFromEdits") } }
 
     private init() {
         let cat = Resources.catalog
@@ -64,6 +65,7 @@ final class Settings: ObservableObject {
         preferences = d.string(forKey: "preferences") ?? ""
         styleOverrides = d.dictionary(forKey: "styleOverrides") as? [String: String] ?? [:]
         vocabulary = d.string(forKey: "vocabulary") ?? ""
+        learnFromEdits = d.object(forKey: "learnFromEdits") as? Bool ?? true
     }
 
     var asrModel: ModelEntry? { Resources.catalog.model(asrModelID) }
